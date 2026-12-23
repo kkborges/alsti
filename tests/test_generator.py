@@ -66,3 +66,49 @@ def test_steps_use_project_default_language():
         default_language="javascript",
     )
     assert [s.language for s in steps] == [Language.JAVASCRIPT, Language.PYTHON]
+
+
+def test_generated_project_is_validated_and_fixed(make_generator, config):
+    from src.gemini_client import FileChange, ProjectFix
+    from src.main import generation_succeeded
+    from src.project_validator import METADATA_FILE
+
+    config.project_validation = True
+    steps = [
+        ProjectStep("Database", "Create Base", Language.PYTHON, "database.py"),
+        ProjectStep("User model", "Create User", Language.PYTHON, "models/user.py"),
+    ]
+    fixed_user = "from database import Base\n\nclass User(Base):\n    pass\n"
+    gen = make_generator(
+        # each file is valid on its own, but the import between them is wrong
+        ["class Base:\n    pass\n", "from database import BaseModel\n\nclass User(BaseModel):\n    pass\n"],
+        fixes=[ProjectFix(explanation="Use Base.",
+                          files=[FileChange(path="models/user.py", content=fixed_user)])],
+    )
+    results = gen.generate_project("demo", steps, "demo")
+
+    assert all(r.success for r in results)
+    assert gen.project_outcome.success and len(gen.project_outcome.rounds) == 1
+    assert "BaseModel" in gen.gemini_client.fix_calls[0]["error"]
+    assert (gen.project_dir / "models/user.py").read_text() == fixed_user
+    assert (gen.project_dir / METADATA_FILE).exists()
+    assert generation_succeeded(results, gen.project_outcome)
+
+
+def test_project_validation_can_be_skipped(make_generator, config):
+    config.project_validation = True
+    gen = make_generator([FIXED])
+    gen.generate_project("demo", [_step()], "demo", validate_project=False)
+    assert gen.project_outcome is None
+    assert not (gen.project_dir / ".venv").exists()
+
+
+def test_failed_project_validation_fails_the_run(make_generator, config):
+    from src.main import generation_succeeded
+    from src.project_validator import ProjectValidationOutcome
+
+    config.project_validation = False
+    gen = make_generator([FIXED])
+    results = gen.generate_project("demo", [_step()], "demo")
+    assert generation_succeeded(results, None)
+    assert not generation_succeeded(results, ProjectValidationOutcome(False, [], []))

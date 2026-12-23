@@ -92,6 +92,45 @@ python -m src.main quick \
   --filename api.py
 ```
 
+### Modo 3: Validar (e corrigir) um projeto já gerado
+
+```bash
+# valida e pede ao Gemini para corrigir o que falhar
+python -m src.main validate generated/sales_control_system
+
+# só relata os problemas, sem chamar o Gemini
+python -m src.main validate generated/sales_control_system --no-fix
+```
+
+Nos comandos `generate` e `quick`, a validação do projeto roda automaticamente no fim. Use `--skip-project-validation` para pular.
+
+## ✅ Validação do Projeto Inteiro
+
+Verificar só a sintaxe de cada arquivo deixa passar os erros mais comuns: um import que aponta para um nome que não existe em outro arquivo, um pacote usado sem constar no `requirements.txt` ou um teste que falha. Por isso, depois de gerar todas as etapas, o projeto é validado como um todo:
+
+1. **Instala as dependências** num lugar isolado, dentro do próprio projeto: `.venv` (Python), `node_modules` (Node), `vendor/` (PHP/Ruby), `target/` (Rust/Maven).
+2. **Importa ou compila todos os arquivos juntos**, o que pega erros entre arquivos.
+3. **Roda os testes do projeto**, se houver.
+
+Enquanto alguma verificação falhar, o erro e os arquivos envolvidos vão para o Gemini. Ele devolve os arquivos a alterar, com o conteúdo completo, e as verificações rodam de novo (até `PROJECT_FIX_ATTEMPTS` rodadas). Uma correção pode mexer em vários arquivos de uma vez, por exemplo no import de um model e no `requirements.txt`. O Gemini também recebe as correções já tentadas, para não repetir a mesma. Ele não pode gravar fora da pasta do projeto, nem em `.venv`, `node_modules` e semelhantes.
+
+| Linguagem | Verificações |
+|---|---|
+| Python | cria `.venv`, `pip install -r requirements.txt`, importa cada módulo, `pytest` (se houver `test_*.py`) |
+| Node / TypeScript | `npm install`, `tsc --noEmit` (se houver `.ts`), `npm run build` e `npm test` (se definidos no `package.json`) |
+| Java | `mvn test` (com `pom.xml`), `gradle build` (com `build.gradle`) ou `javac` de todos os arquivos juntos |
+| Go | `go mod tidy`, `go build ./...`, `go vet ./...`, `go test ./...` (com `go.mod`) |
+| Rust | `cargo build`, `cargo test` (com `Cargo.toml`) |
+| PHP | `composer install`, `php -l` em todos os arquivos, `phpunit` (se houver) |
+| Ruby | `bundle install`, `ruby -c` em todos os arquivos, `rspec` (se houver `spec/`) |
+| C# | `dotnet build`, `dotnet test` (com `.csproj`/`.sln`) |
+
+Problemas de ambiente (ferramenta ausente, sem rede, instalação que estourou o tempo) não são enviados ao Gemini: a validação para e diz o que falta.
+
+O resultado fica em `generated/<projeto>/VALIDATION_REPORT.md`: as verificações, o erro final (se houver) e o que cada rodada de correção alterou.
+
+> ⚠️ **Segurança:** a validação **executa o código gerado** (imports, builds, testes) e **instala os pacotes escolhidos pelo Gemini** na sua máquina. Prefira rodar numa máquina virtual ou num container. Para desligar: `PROJECT_VALIDATION=false` no `.env` ou `--skip-project-validation`.
+
 ## 📁 Estrutura do Projeto
 
 ```
@@ -105,8 +144,10 @@ alsti/
 │   ├── main.py              # CLI principal
 │   ├── config.py            # Gerenciamento de configuração
 │   ├── gemini_client.py     # Cliente da API Gemini
-│   ├── code_validator.py    # Validador/compilador
+│   ├── code_validator.py    # Validador de sintaxe por arquivo
+│   ├── project_validator.py # Validação e correção do projeto inteiro
 │   └── code_generator.py    # Orquestrador
+├── tests/                   # Testes automatizados (pytest)
 ├── examples/                # Projetos de exemplo
 │   ├── simple_calculator.json
 │   └── sales_control_system.json
@@ -176,7 +217,13 @@ Se um compilador não for encontrado, a etapa para com um "problema de ambiente"
 #### Configuração de Saída
 - `GENERATED_CODE_DIR`: Diretório para código gerado (padrão: `./generated`)
 - `MAX_RETRY_ATTEMPTS`: Máximo de tentativas de correção (padrão: `5`)
-- `VALIDATION_TIMEOUT`: Timeout para validação em segundos (padrão: `30`)
+- `VALIDATION_TIMEOUT`: Timeout para validação em segundos (padrão: `30`; também é o limite para importar cada módulo Python)
+
+#### Validação do Projeto Inteiro
+- `PROJECT_VALIDATION`: Valida o projeto todo ao final da geração (padrão: `true`)
+- `PROJECT_FIX_ATTEMPTS`: Rodadas de correção do projeto pelo Gemini (padrão: `5`)
+- `INSTALL_TIMEOUT`: Segundos para instalar dependências (padrão: `600`)
+- `TEST_TIMEOUT`: Segundos para builds e testes (padrão: `300`)
 
 #### Logging
 - `LOG_LEVEL`: Nível de log (padrão: `INFO`)
@@ -187,10 +234,11 @@ Se um compilador não for encontrado, a etapa para com um "problema de ambiente"
 1. **Planejamento**: Você define as etapas do projeto em um arquivo JSON
 2. **Criação da pasta**: Sistema cria uma subpasta em `generated/` para o projeto
 3. **Geração**: O Gemini gera o código para cada etapa
-4. **Validação**: O código é compilado/executado para verificar erros
-5. **Correção**: Se houver erros, são enviados de volta ao Gemini
+4. **Validação do arquivo**: A sintaxe de cada arquivo é verificada pelo compilador/interpretador
+5. **Correção**: Se houver erros, o código e o erro são enviados de volta ao Gemini
 6. **Iteração**: O processo se repete até o código estar válido ou atingir o limite de tentativas
 7. **Salvamento**: O código válido é salvo em `generated/<project_name>/`
+8. **Validação do projeto**: Dependências instaladas, todos os arquivos importados/compilados juntos e testes executados, com correção pelo Gemini enquanto algo falhar (veja [Validação do Projeto Inteiro](#-validação-do-projeto-inteiro))
 
 ### 🎯 Garantia de Conteúdo Específico por Arquivo
 
@@ -206,9 +254,17 @@ O sistema instrui o Gemini a:
 
 - **config.py**: Carrega e gerencia configurações do `.env`
 - **gemini_client.py**: Interage com a API do Gemini
-- **code_validator.py**: Valida código compilando/executando
+- **code_validator.py**: Verifica a sintaxe de cada arquivo
+- **project_validator.py**: Valida o projeto inteiro (dependências, imports/build, testes) e conduz as rodadas de correção
 - **code_generator.py**: Orquestra o processo de geração com retry logic
 - **main.py**: Interface CLI usando Click
+
+### Testes
+
+```bash
+python -m pytest                   # tudo (alguns testes instalam pacotes do PyPI/npm)
+python -m pytest -m "not network"  # sem acesso à internet
+```
 
 ### Adicionar Suporte para Nova Linguagem
 

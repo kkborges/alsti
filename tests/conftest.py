@@ -19,6 +19,7 @@ def config(tmp_path, monkeypatch):
     env_file.write_text("")
     cfg = load_config(str(env_file))
     cfg.max_retry_attempts = 3
+    cfg.project_validation = False  # tests that want it turn it on
     return cfg
 
 
@@ -30,9 +31,16 @@ def validator(config):
 class FakeGemini:
     """Stands in for GeminiClient: returns queued answers and records calls."""
 
-    def __init__(self, answers):
+    def __init__(self, answers, fixes=()):
         self.answers = list(answers)
+        self.fixes = list(fixes)
         self.calls = []
+        self.fix_calls = []
+
+    def fix_project(self, description, check_name, error, file_tree, files,
+                    previous_attempts=None):
+        self.fix_calls.append({"check": check_name, "error": error, "files": dict(files)})
+        return self.fixes.pop(0)
 
     def generate_code(self, prompt, context=None, previous_error=None,
                       previous_code=None, filename=None):
@@ -54,9 +62,9 @@ class FakeGemini:
 
 @pytest.fixture
 def make_generator(config):
-    def _make(answers):
+    def _make(answers, fixes=()):
         generator = CodeGenerator(config)
-        generator.gemini_client = FakeGemini(answers)
+        generator.gemini_client = FakeGemini(answers, fixes)
         generator.console = Console(file=open("/dev/null", "w") if Path("/dev/null").exists() else None)
         return generator
     return _make

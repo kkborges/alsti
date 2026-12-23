@@ -87,6 +87,12 @@ class Config(BaseModel):
     max_retry_attempts: int = 5
     validation_timeout: int = 30
 
+    # Whole-project validation (dependencies, imports/build, tests)
+    project_validation: bool = True
+    project_fix_attempts: int = 5
+    install_timeout: int = 600
+    test_timeout: int = 300
+
     # Logging
     log_level: str = "INFO"
     log_file: Path = Path("./gemini-code-generator.log")
@@ -141,6 +147,11 @@ def load_config(env_file: Optional[str] = None) -> Config:
         generated_code_dir=Path(get("GENERATED_CODE_DIR", "./generated")),
         max_retry_attempts=int(get("MAX_RETRY_ATTEMPTS", "5")),
         validation_timeout=int(get("VALIDATION_TIMEOUT", "30")),
+        project_validation=get("PROJECT_VALIDATION", "true").strip().lower()
+        not in ("0", "false", "no", "off"),
+        project_fix_attempts=int(get("PROJECT_FIX_ATTEMPTS", "5")),
+        install_timeout=int(get("INSTALL_TIMEOUT", "600")),
+        test_timeout=int(get("TEST_TIMEOUT", "300")),
         log_level=get("LOG_LEVEL", "INFO"),
         log_file=Path(get("LOG_FILE", "./gemini-code-generator.log")),
         warnings=warnings,

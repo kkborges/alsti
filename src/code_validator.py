@@ -213,22 +213,34 @@ class CodeValidator:
                 return f"{match.group(1)}.java"
         return self.DEFAULT_FILENAMES[language]
 
+    # Commands tried, in order, when a tool has no path configured
+    DEFAULT_COMMANDS = {
+        "python": ["python3", "python"],
+        "pip": ["pip3", "pip"],
+        "maven": ["mvn"],
+    }
+
     def _tool(self, tool: str) -> str:
         """Return the executable for a tool, or raise ToolNotAvailableError."""
+        var = TOOL_ENV_VARS[tool]
         configured = getattr(self.language_paths, tool)
-        command = configured or tool
-        resolved = shutil.which(command)
-        if resolved is None:
-            var = TOOL_ENV_VARS[tool]
-            if configured:
+        if configured:
+            resolved = shutil.which(str(Path(configured).expanduser()))
+            if resolved is None:
                 raise ToolNotAvailableError(
                     f"'{configured}' (set in {var}) is not an executable file. "
                     f"Fix {var} in .env."
                 )
-            raise ToolNotAvailableError(
-                f"'{tool}' was not found on PATH. Install it or set {var} in .env."
-            )
-        return resolved
+            return resolved
+
+        commands = self.DEFAULT_COMMANDS.get(tool, [tool])
+        for command in commands:
+            resolved = shutil.which(command)
+            if resolved:
+                return resolved
+        raise ToolNotAvailableError(
+            f"'{commands[0]}' was not found on PATH. Install it or set {var} in .env."
+        )
 
     def _run_command(self, command: List[str], cwd: Path) -> ValidationResult:
         """Run a validation command inside the temporary directory."""

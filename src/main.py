@@ -13,6 +13,7 @@ from rich.console import Console
 from .config import get_config
 from .code_generator import CodeGenerator, ProjectStep
 from .code_validator import Language
+from .gemini_client import GeminiClient
 
 
 console = Console()
@@ -52,7 +53,12 @@ def cli():
     help="Project description (overrides file)",
     default=None,
 )
-def generate(project_file: str, description: str):
+@click.option(
+    "--skip-project-validation",
+    is_flag=True,
+    help="Do not install dependencies, import/build the project or run its tests at the end",
+)
+def generate(project_file: str, description: str, skip_project_validation: bool):
     """
     Generate a project from a JSON specification file.
 
@@ -115,10 +121,13 @@ def generate(project_file: str, description: str):
 
         # Generate project
         generator = CodeGenerator(config)
-        results = generator.generate_project(project_description, steps, project_name)
+        results = generator.generate_project(
+            project_description, steps, project_name,
+            validate_project=False if skip_project_validation else None,
+        )
 
-        # Exit with error code if any step failed
-        if any(not r.success for r in results):
+        # Exit with error code if any step or the project validation failed
+        if not generation_succeeded(results, generator.project_outcome):
             sys.exit(1)
 
     except ValueError as e:
@@ -153,7 +162,12 @@ def generate(project_file: str, description: str):
     required=True,
     help="Output filename",
 )
-def quick(description: str, language: str, filename: str):
+@click.option(
+    "--skip-project-validation",
+    is_flag=True,
+    help="Do not install dependencies, import/build the project or run its tests at the end",
+)
+def quick(description: str, language: str, filename: str, skip_project_validation: bool):
     """
     Quickly generate a single file without a project specification.
 
@@ -182,9 +196,12 @@ def quick(description: str, language: str, filename: str):
 
         # Generate
         generator = CodeGenerator(config)
-        results = generator.generate_project(description, [step], project_name)
+        results = generator.generate_project(
+            description, [step], project_name,
+            validate_project=False if skip_project_validation else None,
+        )
 
-        if not results[0].success:
+        if not generation_succeeded(results, generator.project_outcome):
             sys.exit(1)
 
     except ValueError as e:
@@ -197,6 +214,54 @@ def quick(description: str, language: str, filename: str):
         console.print(f"[red]Error: {e}[/red]")
         logger.exception("Fatal error")
         sys.exit(1)
+
+
+@cli.command()
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.option("--no-fix", is_flag=True, help="Only report problems; do not ask Gemini to fix them")
+@click.option("--description", "-d", default=None,
+              help="Project description (default: the one recorded when it was generated)")
+def validate(project_dir: str, no_fix: bool, description: str):
+    """
+    Validate an already generated project and fix it with Gemini.
+
+    Installs the dependencies, imports/builds every file, runs the tests and,
+    while something fails, sends the error to Gemini and applies its fix.
+
+    Example:
+    python -m src.main validate generated/sales_control_system
+    """
+    from .project_validator import METADATA_FILE, ProjectRepairer
+
+    try:
+        config = get_config()
+        setup_logging(config.log_level, config.log_file)
+        show_config_warnings(config)
+
+        project_path = Path(project_dir)
+        if description is None:
+            metadata_file = project_path / METADATA_FILE
+            if metadata_file.exists():
+                description = json.loads(metadata_file.read_text(encoding="utf-8")).get("description")
+        description = description or project_path.name
+
+        gemini_client = None if no_fix else GeminiClient(config)
+        outcome = ProjectRepairer(config, gemini_client, console).validate_and_fix(
+            project_path, description, fix=not no_fix
+        )
+        if not outcome.success:
+            sys.exit(1)
+
+    except ValueError as e:
+        console.print(f"[red]Configuration error: {e}[/red]")
+        sys.exit(1)
+
+
+def generation_succeeded(results, project_outcome) -> bool:
+    """All steps passed and, if the project was validated, so was the project."""
+    steps_ok = all(r.success for r in results)
+    project_ok = project_outcome is None or project_outcome.success
+    return steps_ok and project_ok
 
 
 @cli.command()

@@ -57,7 +57,11 @@ class CodeGenerator:
         self.project_dir = None  # Will be set during project generation
 
     def generate_project(
-        self, project_description: str, steps: List[ProjectStep], project_name: str = None
+        self,
+        project_description: str,
+        steps: List[ProjectStep],
+        project_name: str = None,
+        validate_project: Optional[bool] = None,
     ) -> List[GenerationResult]:
         """
         Generate a complete project by executing steps in order.
@@ -80,6 +84,8 @@ class CodeGenerator:
         # Create project directory
         self.project_dir = self.config.generated_code_dir / project_name
         self.project_dir.mkdir(parents=True, exist_ok=True)
+        self.project_outcome = None
+        self._save_metadata(project_description, steps)
 
         logger.info(f"Starting project generation: {project_description}")
         logger.info(f"Project directory: {self.project_dir}")
@@ -142,7 +148,41 @@ class CodeGenerator:
                 # You may want to break here depending on dependencies
 
         self._print_summary(results)
+
+        if validate_project is None:
+            validate_project = self.config.project_validation
+        api_or_env_failure = any(
+            not r.success and r.validation_result.environment_error for r in results
+        )
+        if validate_project and api_or_env_failure:
+            self.console.print(
+                "[yellow]Project validation skipped: fix the API/environment problem above first.[/yellow]"
+            )
+        elif validate_project:
+            from .project_validator import ProjectRepairer
+            repairer = ProjectRepairer(self.config, self.gemini_client, self.console)
+            try:
+                self.project_outcome = repairer.validate_and_fix(
+                    self.project_dir, project_description
+                )
+            except GeminiAPIError as e:
+                self.console.print(f"[bold red]✗ Gemini API failure: {e}[/bold red]")
         return results
+
+    def _save_metadata(self, project_description: str, steps: List[ProjectStep]):
+        """Record what the project is, for `validate` to reuse later."""
+        import json
+        from .project_validator import METADATA_FILE
+        metadata = {
+            "description": project_description,
+            "steps": [
+                {"name": s.name, "filename": s.filename, "language": s.language.value}
+                for s in steps
+            ],
+        }
+        (self.project_dir / METADATA_FILE).write_text(
+            json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
 
     def _generate_step(
         self,

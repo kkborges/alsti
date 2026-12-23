@@ -109,3 +109,49 @@ def test_network_error_is_retried(config, monkeypatch):
     client, models = _client(config, [ConnectionError("connection reset"), _ok("x = 1")])
     assert client.generate_code("Create x") == "x = 1"
     assert models.calls == 2
+
+
+def test_fix_project_parses_json_answer(config):
+    answer = ('```json\n{"explanation": "Added sqlalchemy.", "files": '
+              '[{"path": "requirements.txt", "content": "flask\\nsqlalchemy\\n"}]}\n```')
+    client, models = _client(config, [SimpleNamespace(text=answer, parsed=None, candidates=[])])
+    fix = client.fix_project("demo", "python: import every module",
+                             "ModuleNotFoundError: No module named 'sqlalchemy'",
+                             ["app.py", "requirements.txt"], {"requirements.txt": "flask\n"})
+    assert fix.explanation == "Added sqlalchemy."
+    assert fix.files[0].path == "requirements.txt"
+    assert fix.files[0].content == "flask\nsqlalchemy\n"
+
+
+def test_fix_project_requests_structured_json(config):
+    from src.gemini_client import ProjectFix
+    captured = {}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(parsed=ProjectFix(explanation="ok", files=[]),
+                                   text="", candidates=[])
+
+    client = GeminiClient(config, client=SimpleNamespace(models=Models()))
+    assert client.fix_project("d", "c", "e", [], {}).explanation == "ok"
+    assert captured["config"].response_mime_type == "application/json"
+    assert captured["config"].response_schema is ProjectFix
+
+
+def test_fix_project_prompt_has_error_files_and_history():
+    prompt = GeminiClient.build_project_fix_prompt(
+        "Sales system", "python: run tests (pytest)", "assert -1 == 5",
+        ["calc.py", "test_calc.py"], {"calc.py": "def add(a, b):\n    return a - b\n"},
+        ["python: run tests (pytest): changed the test"],
+    )
+    for expected in ["Sales system", "python: run tests (pytest)", "assert -1 == 5",
+                     "--- calc.py ---", "return a - b", "changed the test",
+                     "Do not weaken, skip or delete tests"]:
+        assert expected in prompt
+
+
+def test_invalid_fix_json_is_an_empty_response(config):
+    client, _ = _client(config, [SimpleNamespace(text="not json", parsed=None, candidates=[])])
+    with pytest.raises(gemini_client.GeminiEmptyResponseError):
+        client.fix_project("d", "c", "e", [], {})

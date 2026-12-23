@@ -5,11 +5,12 @@ Gemini API client for code generation (google-genai SDK).
 import importlib
 import re
 import time
-from typing import Optional, Tuple, Type
+from typing import Dict, List, Optional, Tuple, Type
 
 from google import genai
 from google.genai import errors, types
 from loguru import logger
+from pydantic import BaseModel, ValidationError
 
 from .config import Config
 
@@ -45,6 +46,36 @@ class GeminiAPIError(Exception):
 
 class GeminiEmptyResponseError(Exception):
     """Gemini answered without any text (e.g. blocked by safety filters)."""
+
+
+class FileChange(BaseModel):
+    """One file to create or replace, with its complete content."""
+
+    path: str
+    content: str
+
+
+class ProjectFix(BaseModel):
+    """Gemini's answer to a project-level validation failure."""
+
+    explanation: str
+    files: List[FileChange]
+
+
+PROJECT_FIX_INSTRUCTIONS = (
+    "\n### Instructions:\n"
+    "- Find the root cause of the error and fix it with the smallest set of changes\n"
+    "- Return every file you change with its COMPLETE new content (not a diff)\n"
+    "- You may create a missing file, e.g. add a package to the dependency file\n"
+    "- Paths are relative to the project root and use '/'\n"
+    "- Do not change files that do not need to change\n"
+    "- Do not weaken, skip or delete tests to make them pass; fix the code instead,\n"
+    "  unless the test itself is clearly wrong\n"
+    "- Modules must not start servers or block when imported: guard entry points\n"
+    "  (e.g. if __name__ == '__main__': in Python)\n"
+    "- Dependency files list package names WITHOUT versions\n"
+    "- In 'explanation', say in one or two sentences what was wrong and what you changed"
+)
 
 
 class GeminiClient:
@@ -89,7 +120,71 @@ class GeminiClient:
         logger.info("Successfully generated code from Gemini")
         return text
 
-    def _call_api(self, full_prompt: str):
+    def fix_project(
+        self,
+        project_description: str,
+        check_name: str,
+        error: str,
+        file_tree: List[str],
+        files: Dict[str, str],
+        previous_attempts: Optional[List[str]] = None,
+    ) -> ProjectFix:
+        """
+        Ask Gemini to fix a project-level failure (install, import, build, tests).
+
+        Raises:
+            GeminiAPIError: the API failed and retrying will not help
+            GeminiEmptyResponseError: no usable answer
+        """
+        prompt = self.build_project_fix_prompt(
+            project_description, check_name, error, file_tree, files, previous_attempts
+        )
+        logger.debug(f"Sending project fix prompt to Gemini: {prompt[:200]}...")
+        response = self._call_api(
+            prompt,
+            response_mime_type="application/json",
+            response_schema=ProjectFix,
+        )
+
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, ProjectFix):
+            return parsed
+        text = response.text
+        if not text or not text.strip():
+            raise GeminiEmptyResponseError("Empty response from Gemini for the project fix")
+        try:
+            return ProjectFix.model_validate_json(self.extract_code_from_response(text))
+        except ValidationError as e:
+            raise GeminiEmptyResponseError(f"Gemini's fix was not valid JSON: {e}") from e
+
+    @staticmethod
+    def build_project_fix_prompt(
+        project_description: str,
+        check_name: str,
+        error: str,
+        file_tree: List[str],
+        files: Dict[str, str],
+        previous_attempts: Optional[List[str]] = None,
+    ) -> str:
+        """Build the prompt for a project-level fix."""
+        parts = [
+            f"### Project:\n{project_description}",
+            "\n### Project files:\n" + "\n".join(file_tree),
+            f"\n### Failed check:\n{check_name}",
+            f"\n### Error output:\n{error}",
+        ]
+        if previous_attempts:
+            parts.append(
+                "\n### Fixes already tried (they did not solve the problem, try something else):\n"
+                + "\n".join(f"- {a}" for a in previous_attempts)
+            )
+        parts.append("\n### Current content of the relevant files:")
+        for path, content in files.items():
+            parts.append(f"\n--- {path} ---\n{content}")
+        parts.append(PROJECT_FIX_INSTRUCTIONS)
+        return "\n".join(parts)
+
+    def _call_api(self, full_prompt: str, **generation_options):
         """Call the API, retrying with backoff on rate limits and server errors."""
         retries = max(0, self.config.gemini_api_retries)
         for attempt in range(retries + 1):
@@ -98,7 +193,8 @@ class GeminiClient:
                     model=self.model,
                     contents=full_prompt,
                     config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_INSTRUCTION
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        **generation_options,
                     ),
                 )
             except errors.APIError as e:
