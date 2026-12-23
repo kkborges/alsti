@@ -1,0 +1,22 @@
+# Google Gen AI SDK (Gemini)
+google-genai
+
+# Environment variable management
+python-dotenv
+
+# CLI and user interaction
+click
+colorama
+rich
+
+# JSON and data handling
+pydantic
+
+# Logging
+loguru
+
+# HTTP requests
+requests
+
+# Testing and validation
+pytest
