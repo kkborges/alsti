@@ -48,10 +48,10 @@ cp .env.example .env
 GEMINI_API_KEY=sua_chave_api_aqui
 ```
 
-5. Configure os paths dos compiladores/interpretadores no `.env` (opcional, usa defaults do sistema):
+5. Configure os paths dos compiladores/interpretadores no `.env` (opcional; sem eles, usa o comando encontrado no PATH):
 ```env
-PYTHON_PATH=/usr/bin/python3
-NODE_PATH=/usr/bin/node
+BIN_PYTHON=/usr/bin/python3
+BIN_NODE=/usr/bin/node
 # ... outros paths
 ```
 
@@ -153,18 +153,25 @@ python -m src.main quick \
 
 #### Configuração da API Gemini
 - `GEMINI_API_KEY`: Sua chave da API (obrigatório)
-- `GEMINI_MODEL`: Modelo a usar (padrão: `gemini-1.5-pro`)
+- `GEMINI_MODEL`: Modelo a usar (padrão: `gemini-3.8-flash`; veja a [lista de modelos atuais](https://ai.google.dev/gemini-api/docs/models))
+- `GEMINI_API_RETRIES`: Novas tentativas em caso de limite de requisições (429) ou erro do servidor (5xx), com espera crescente (padrão: `4`)
+
+Erros da API que não se resolvem tentando de novo (chave inválida, modelo inexistente) interrompem a geração com uma dica do que corrigir; eles nunca são enviados ao Gemini como se fossem erro no código.
 
 #### Paths das Linguagens
-Configure os paths para os compiladores/interpretadores:
-- `PYTHON_PATH`, `PIP_PATH`
-- `NODE_PATH`, `NPM_PATH`, `NPX_PATH`
-- `JAVA_PATH`, `JAVAC_PATH`, `MAVEN_PATH`, `GRADLE_PATH`
-- `DOTNET_PATH`
-- `PHP_PATH`, `COMPOSER_PATH`
-- `GO_PATH`
-- `CARGO_PATH`, `RUSTC_PATH`
-- `RUBY_PATH`, `GEM_PATH`, `BUNDLE_PATH`
+Configure os paths para os compiladores/interpretadores (opcional; sem eles, usa o comando encontrado no PATH):
+- `BIN_PYTHON`, `BIN_PIP`
+- `BIN_NODE`, `BIN_NPM`, `BIN_NPX`
+- `BIN_JAVA`, `BIN_JAVAC`, `BIN_MAVEN`, `BIN_GRADLE`
+- `BIN_DOTNET`
+- `BIN_PHP`, `BIN_COMPOSER`
+- `BIN_GO`
+- `BIN_CARGO`, `BIN_RUSTC`
+- `BIN_RUBY`, `BIN_GEM`, `BIN_BUNDLE`
+
+> **Por que `BIN_`?** Os nomes antigos (`NODE_PATH`, `GEM_PATH`, `BUNDLE_PATH`, `PIP_PATH`…) já são variáveis que o Node, o RubyGems, o Bundler e o pip leem com outro significado. Os nomes antigos ainda funcionam dentro do `.env`, com um aviso, mas devem ser renomeados. O `.env` também não é mais copiado para o ambiente dos compiladores.
+
+Se um compilador não for encontrado, a etapa para com um "problema de ambiente", sem gastar tentativas do Gemini.
 
 #### Configuração de Saída
 - `GENERATED_CODE_DIR`: Diretório para código gerado (padrão: `./generated`)
@@ -280,7 +287,11 @@ generated/
 - Configure o path correto no `.env`
 - Teste manualmente: `python3 --version`, `node --version`, etc.
 
+### Erro 404 / modelo não encontrado
+- O modelo em `GEMINI_MODEL` foi desligado ou o nome está errado. Escolha um da [lista de modelos atuais](https://ai.google.dev/gemini-api/docs/models).
+
 ### Código gerado continua falhando
+- A última versão que falhou fica em `generated/<projeto>/_failed/` para inspeção
 - Aumente `MAX_RETRY_ATTEMPTS` no `.env`
 - Torne a descrição da etapa mais específica e detalhada
 - Verifique os logs em `gemini-code-generator.log`
@@ -324,11 +335,6 @@ python -m src.main quick \
   -d "Create comprehensive pytest tests for a user authentication module" \
   -l python \
   -f test_auth.py
-```
-
-### Criar um microserviço
-```bash
-python -m src.main generate examples/microservice.json
 ```
 
 ## 📊 Logs e Debugging

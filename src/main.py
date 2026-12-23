@@ -25,6 +25,12 @@ def setup_logging(log_level: str, log_file: Path):
     logger.add(log_file, level=log_level, rotation="10 MB")
 
 
+def show_config_warnings(config) -> None:
+    """Print configuration warnings (e.g. old variable names in .env)."""
+    for warning in config.warnings:
+        console.print(f"[yellow]⚠ {warning}[/yellow]")
+
+
 @click.group()
 @click.version_option(version="1.0.0")
 def cli():
@@ -78,6 +84,7 @@ def generate(project_file: str, description: str):
         # Load configuration
         config = get_config()
         setup_logging(config.log_level, config.log_file)
+        show_config_warnings(config)
 
         console.print("[bold]Gemini Code Generator[/bold]", style="blue")
         console.print("=" * 50 + "\n")
@@ -98,7 +105,10 @@ def generate(project_file: str, description: str):
             project_name = Path(project_file).stem
 
         # Parse steps
-        steps = parse_steps(project_spec.get("steps", []))
+        steps = parse_steps(
+            project_spec.get("steps", []),
+            default_language=project_spec.get("language") or "python",
+        )
         if not steps:
             console.print("[red]Error: No steps defined in project file[/red]")
             sys.exit(1)
@@ -154,6 +164,7 @@ def quick(description: str, language: str, filename: str):
         # Load configuration
         config = get_config()
         setup_logging(config.log_level, config.log_file)
+        show_config_warnings(config)
 
         console.print("[bold]Gemini Code Generator - Quick Mode[/bold]", style="blue")
         console.print("=" * 50 + "\n")
@@ -217,12 +228,13 @@ def init():
     )
 
 
-def parse_steps(steps_data: List[dict]) -> List[ProjectStep]:
+def parse_steps(steps_data: List[dict], default_language: str = "python") -> List[ProjectStep]:
     """
     Parse steps from JSON data.
 
     Args:
         steps_data: List of step dictionaries
+        default_language: Project-level language, used by steps without "language"
 
     Returns:
         List of ProjectStep objects
@@ -232,7 +244,7 @@ def parse_steps(steps_data: List[dict]) -> List[ProjectStep]:
         step = ProjectStep(
             name=step_data["name"],
             description=step_data["description"],
-            language=Language(step_data.get("language", "python")),
+            language=Language(step_data.get("language") or default_language),
             filename=step_data["filename"],
             dependencies=step_data.get("dependencies", []),
         )

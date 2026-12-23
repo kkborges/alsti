@@ -1,36 +1,74 @@
 """
 Configuration module for Gemini Code Generator.
-Loads environment variables and provides access to application settings.
+
+Values come from the process environment first, then from the .env file.
+The .env file is read WITHOUT copying it into os.environ, so nothing in it
+leaks into the compilers and interpreters started during validation.
 """
 
 import os
 from pathlib import Path
-from typing import Optional
-from dotenv import load_dotenv
+from typing import Dict, List, Optional
+
+from dotenv import dotenv_values, find_dotenv
 from pydantic import BaseModel, Field
+
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+# Tool name -> environment variable holding the path to its executable.
+# The BIN_ prefix is not used by any language toolchain, unlike the old names
+# (NODE_PATH, GEM_PATH, BUNDLE_PATH, PIP_PATH, ...), which those tools read
+# with a different meaning.
+TOOL_ENV_VARS: Dict[str, str] = {
+    "python": "BIN_PYTHON",
+    "pip": "BIN_PIP",
+    "node": "BIN_NODE",
+    "npm": "BIN_NPM",
+    "npx": "BIN_NPX",
+    "java": "BIN_JAVA",
+    "javac": "BIN_JAVAC",
+    "maven": "BIN_MAVEN",
+    "gradle": "BIN_GRADLE",
+    "dotnet": "BIN_DOTNET",
+    "php": "BIN_PHP",
+    "composer": "BIN_COMPOSER",
+    "go": "BIN_GO",
+    "cargo": "BIN_CARGO",
+    "rustc": "BIN_RUSTC",
+    "ruby": "BIN_RUBY",
+    "gem": "BIN_GEM",
+    "bundle": "BIN_BUNDLE",
+}
+
+# Names used by earlier versions of this project. They are still honoured,
+# but only when written in the .env file: in the process environment they
+# usually belong to the toolchains (e.g. NODE_PATH is Node's module path).
+LEGACY_TOOL_ENV_VARS: Dict[str, str] = {
+    tool: f"{tool.upper()}_PATH" for tool in TOOL_ENV_VARS
+}
 
 
 class LanguagePaths(BaseModel):
-    """Paths to language compilers and interpreters."""
+    """Paths to language compilers and interpreters (None = look up on PATH)."""
 
-    python: Optional[str] = Field(default=None)
-    pip: Optional[str] = Field(default=None)
-    node: Optional[str] = Field(default=None)
-    npm: Optional[str] = Field(default=None)
-    npx: Optional[str] = Field(default=None)
-    java: Optional[str] = Field(default=None)
-    javac: Optional[str] = Field(default=None)
-    maven: Optional[str] = Field(default=None)
-    gradle: Optional[str] = Field(default=None)
-    dotnet: Optional[str] = Field(default=None)
-    php: Optional[str] = Field(default=None)
-    composer: Optional[str] = Field(default=None)
-    go: Optional[str] = Field(default=None)
-    cargo: Optional[str] = Field(default=None)
-    rustc: Optional[str] = Field(default=None)
-    ruby: Optional[str] = Field(default=None)
-    gem: Optional[str] = Field(default=None)
-    bundle: Optional[str] = Field(default=None)
+    python: Optional[str] = None
+    pip: Optional[str] = None
+    node: Optional[str] = None
+    npm: Optional[str] = None
+    npx: Optional[str] = None
+    java: Optional[str] = None
+    javac: Optional[str] = None
+    maven: Optional[str] = None
+    gradle: Optional[str] = None
+    dotnet: Optional[str] = None
+    php: Optional[str] = None
+    composer: Optional[str] = None
+    go: Optional[str] = None
+    cargo: Optional[str] = None
+    rustc: Optional[str] = None
+    ruby: Optional[str] = None
+    gem: Optional[str] = None
+    bundle: Optional[str] = None
 
 
 class Config(BaseModel):
@@ -38,82 +76,77 @@ class Config(BaseModel):
 
     # Gemini API
     gemini_api_key: str
-    gemini_model: str = "gemini-1.5-pro"
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_api_retries: int = 4
 
     # Language paths
-    language_paths: LanguagePaths
+    language_paths: LanguagePaths = Field(default_factory=LanguagePaths)
 
     # Output configuration
-    generated_code_dir: Path = Field(default=Path("./generated"))
+    generated_code_dir: Path = Path("./generated")
     max_retry_attempts: int = 5
     validation_timeout: int = 30
 
     # Logging
     log_level: str = "INFO"
-    log_file: Path = Field(default=Path("./gemini-code-generator.log"))
+    log_file: Path = Path("./gemini-code-generator.log")
 
-    class Config:
-        arbitrary_types_allowed = True
+    # Messages about the configuration (e.g. legacy variable names in use)
+    warnings: List[str] = Field(default_factory=list)
 
 
-def load_config() -> Config:
+def _read_env_file(env_file: Optional[str] = None) -> Dict[str, str]:
+    """Read the .env file into a dict without touching os.environ."""
+    path = env_file or find_dotenv(usecwd=True) or find_dotenv()
+    if not path:
+        return {}
+    return {k: v for k, v in dotenv_values(path).items() if v is not None}
+
+
+def load_config(env_file: Optional[str] = None) -> Config:
     """
-    Load configuration from environment variables.
-
-    Returns:
-        Config: Application configuration
+    Load configuration from the environment and the .env file.
 
     Raises:
         ValueError: If required configuration is missing
     """
-    # Load .env file
-    load_dotenv()
+    file_values = _read_env_file(env_file)
 
-    # Check for required variables
-    api_key = os.getenv("GEMINI_API_KEY")
+    def get(name: str, default: Optional[str] = None) -> Optional[str]:
+        value = os.environ.get(name) or file_values.get(name)
+        return value if value not in (None, "") else default
+
+    api_key = get("GEMINI_API_KEY")
     if not api_key or api_key == "your_gemini_api_key_here":
         raise ValueError(
             "GEMINI_API_KEY not found in environment variables. "
             "Please copy .env.example to .env and set your API key."
         )
 
-    # Load language paths
-    language_paths = LanguagePaths(
-        python=os.getenv("PYTHON_PATH"),
-        pip=os.getenv("PIP_PATH"),
-        node=os.getenv("NODE_PATH"),
-        npm=os.getenv("NPM_PATH"),
-        npx=os.getenv("NPX_PATH"),
-        java=os.getenv("JAVA_PATH"),
-        javac=os.getenv("JAVAC_PATH"),
-        maven=os.getenv("MAVEN_PATH"),
-        gradle=os.getenv("GRADLE_PATH"),
-        dotnet=os.getenv("DOTNET_PATH"),
-        php=os.getenv("PHP_PATH"),
-        composer=os.getenv("COMPOSER_PATH"),
-        go=os.getenv("GO_PATH"),
-        cargo=os.getenv("CARGO_PATH"),
-        rustc=os.getenv("RUSTC_PATH"),
-        ruby=os.getenv("RUBY_PATH"),
-        gem=os.getenv("GEM_PATH"),
-        bundle=os.getenv("BUNDLE_PATH"),
-    )
+    warnings: List[str] = []
+    paths: Dict[str, Optional[str]] = {}
+    for tool, var in TOOL_ENV_VARS.items():
+        value = get(var)
+        legacy = LEGACY_TOOL_ENV_VARS[tool]
+        if value is None and file_values.get(legacy):
+            value = file_values[legacy]
+            warnings.append(f"{legacy} is deprecated in .env; rename it to {var}.")
+        paths[tool] = value
 
-    # Create config
     config = Config(
         gemini_api_key=api_key,
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-1.5-pro"),
-        language_paths=language_paths,
-        generated_code_dir=Path(os.getenv("GENERATED_CODE_DIR", "./generated")),
-        max_retry_attempts=int(os.getenv("MAX_RETRY_ATTEMPTS", "5")),
-        validation_timeout=int(os.getenv("VALIDATION_TIMEOUT", "30")),
-        log_level=os.getenv("LOG_LEVEL", "INFO"),
-        log_file=Path(os.getenv("LOG_FILE", "./gemini-code-generator.log")),
+        gemini_model=get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
+        gemini_api_retries=int(get("GEMINI_API_RETRIES", "4")),
+        language_paths=LanguagePaths(**paths),
+        generated_code_dir=Path(get("GENERATED_CODE_DIR", "./generated")),
+        max_retry_attempts=int(get("MAX_RETRY_ATTEMPTS", "5")),
+        validation_timeout=int(get("VALIDATION_TIMEOUT", "30")),
+        log_level=get("LOG_LEVEL", "INFO"),
+        log_file=Path(get("LOG_FILE", "./gemini-code-generator.log")),
+        warnings=warnings,
     )
 
-    # Create generated code directory if it doesn't exist
     config.generated_code_dir.mkdir(parents=True, exist_ok=True)
-
     return config
 
 
@@ -122,12 +155,7 @@ _config: Optional[Config] = None
 
 
 def get_config() -> Config:
-    """
-    Get the global configuration instance.
-
-    Returns:
-        Config: Application configuration
-    """
+    """Get the global configuration instance."""
     global _config
     if _config is None:
         _config = load_config()

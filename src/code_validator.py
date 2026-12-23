@@ -1,16 +1,23 @@
 """
 Code validator and compiler.
-Validates generated code by compiling/running it and capturing errors.
+Validates generated code by compiling it and capturing errors.
+
+Every check runs inside its own temporary directory (also used as the working
+directory), so compilers never leave files in the project or the current
+directory. The temporary file gets the real name of the generated file.
 """
 
+import re
+import shutil
 import subprocess
 import tempfile
-from pathlib import Path
-from typing import Tuple, Optional
 from enum import Enum
+from pathlib import Path
+from typing import List, Optional
+
 from loguru import logger
 
-from .config import Config
+from .config import TOOL_ENV_VARS, Config
 
 
 class Language(str, Enum):
@@ -28,16 +35,31 @@ class Language(str, Enum):
 
 
 class ValidationResult:
-    """Result of code validation."""
+    """Result of code validation.
 
-    def __init__(self, success: bool, error_message: Optional[str] = None):
+    environment_error=True means the check could not run (missing or broken
+    compiler/interpreter). It is not a problem in the code, so it must not be
+    sent to Gemini for fixing.
+    """
+
+    def __init__(
+        self,
+        success: bool,
+        error_message: Optional[str] = None,
+        environment_error: bool = False,
+    ):
         self.success = success
         self.error_message = error_message
+        self.environment_error = environment_error
 
     def __str__(self):
         if self.success:
             return "Validation successful"
         return f"Validation failed: {self.error_message}"
+
+
+class ToolNotAvailableError(Exception):
+    """A compiler/interpreter needed for validation cannot be run."""
 
 
 class CodeValidator:
@@ -78,6 +100,19 @@ class CodeValidator:
         '.cfg',
     ]
 
+    # Default file name when the step has none, per language
+    DEFAULT_FILENAMES = {
+        Language.PYTHON: "main.py",
+        Language.JAVASCRIPT: "main.js",
+        Language.TYPESCRIPT: "main.ts",
+        Language.JAVA: "Main.java",
+        Language.CSHARP: "Program.cs",
+        Language.PHP: "main.php",
+        Language.GO: "main.go",
+        Language.RUST: "lib.rs",
+        Language.RUBY: "main.rb",
+    }
+
     def __init__(self, config: Config):
         """
         Initialize code validator.
@@ -99,9 +134,6 @@ class CodeValidator:
             True if validation should be skipped
         """
         filename_lower = filename.lower()
-
-        # Get just the filename without path
-        from pathlib import Path
         base_filename = Path(filename).name.lower()
 
         for pattern in self.SKIP_VALIDATION_PATTERNS:
@@ -122,237 +154,164 @@ class CodeValidator:
         self, code: str, language: Language, filename: Optional[str] = None
     ) -> ValidationResult:
         """
-        Validate code by attempting to compile/run it.
+        Validate code by attempting to compile it.
 
         Args:
             code: Code to validate
             language: Programming language
-            filename: Optional filename (will use temp file if not provided)
+            filename: Name of the generated file (used for the temporary copy)
 
         Returns:
             ValidationResult with success status and error message if any
         """
-        # Check if this file should skip validation
         if filename and self.should_skip_validation(filename):
             logger.info(f"Skipping validation for configuration file: {filename}")
             return ValidationResult(True, None)
 
-        logger.info(f"Validating {language} code...")
+        validators = {
+            Language.PYTHON: self._validate_python,
+            Language.JAVASCRIPT: self._validate_javascript,
+            Language.TYPESCRIPT: self._validate_typescript,
+            Language.JAVA: self._validate_java,
+            Language.CSHARP: self._validate_csharp,
+            Language.PHP: self._validate_php,
+            Language.GO: self._validate_go,
+            Language.RUST: self._validate_rust,
+            Language.RUBY: self._validate_ruby,
+        }
+        validator = validators.get(language)
+        if validator is None:
+            return ValidationResult(
+                False, f"Unsupported language: {language}", environment_error=True
+            )
 
+        logger.info(f"Validating {language.value} code...")
         try:
-            if language == Language.PYTHON:
-                return self._validate_python(code, filename)
-            elif language == Language.JAVASCRIPT:
-                return self._validate_javascript(code, filename)
-            elif language == Language.TYPESCRIPT:
-                return self._validate_typescript(code, filename)
-            elif language == Language.JAVA:
-                return self._validate_java(code, filename)
-            elif language == Language.CSHARP:
-                return self._validate_csharp(code, filename)
-            elif language == Language.PHP:
-                return self._validate_php(code, filename)
-            elif language == Language.GO:
-                return self._validate_go(code, filename)
-            elif language == Language.RUST:
-                return self._validate_rust(code, filename)
-            elif language == Language.RUBY:
-                return self._validate_ruby(code, filename)
-            else:
-                return ValidationResult(
-                    False, f"Unsupported language: {language}"
+            with tempfile.TemporaryDirectory(prefix="codegen_validate_") as tmp:
+                workdir = Path(tmp)
+                source = workdir / self._temp_name(code, language, filename)
+                source.write_text(code, encoding="utf-8")
+                return validator(source, workdir)
+        except ToolNotAvailableError as e:
+            logger.error(str(e))
+            return ValidationResult(False, str(e), environment_error=True)
+
+    # ------------------------------------------------------------------ helpers
+
+    def _temp_name(self, code: str, language: Language, filename: Optional[str]) -> str:
+        """Name of the temporary source file (keeps the generated file's name)."""
+        if filename:
+            return Path(filename).name
+        if language == Language.JAVA:
+            # Java requires the file to be named after its public type
+            match = re.search(
+                r"\bpublic\s+(?:(?:abstract|final|sealed|non-sealed|static|strictfp)\s+)*"
+                r"(?:class|interface|enum|record|@interface)\s+(\w+)",
+                code,
+            )
+            if match:
+                return f"{match.group(1)}.java"
+        return self.DEFAULT_FILENAMES[language]
+
+    def _tool(self, tool: str) -> str:
+        """Return the executable for a tool, or raise ToolNotAvailableError."""
+        configured = getattr(self.language_paths, tool)
+        command = configured or tool
+        resolved = shutil.which(command)
+        if resolved is None:
+            var = TOOL_ENV_VARS[tool]
+            if configured:
+                raise ToolNotAvailableError(
+                    f"'{configured}' (set in {var}) is not an executable file. "
+                    f"Fix {var} in .env."
                 )
-        except Exception as e:
-            logger.error(f"Validation error: {e}")
-            return ValidationResult(False, str(e))
+            raise ToolNotAvailableError(
+                f"'{tool}' was not found on PATH. Install it or set {var} in .env."
+            )
+        return resolved
 
-    def _run_command(
-        self, command: list, input_text: Optional[str] = None
-    ) -> Tuple[bool, str]:
-        """
-        Run a command and capture output.
-
-        Args:
-            command: Command and arguments
-            input_text: Optional input to pass to command
-
-        Returns:
-            Tuple of (success, output/error message)
-        """
+    def _run_command(self, command: List[str], cwd: Path) -> ValidationResult:
+        """Run a validation command inside the temporary directory."""
         try:
             result = subprocess.run(
                 command,
-                input=input_text,
+                cwd=cwd,
                 capture_output=True,
                 text=True,
                 timeout=self.config.validation_timeout,
             )
-
-            if result.returncode == 0:
-                return True, result.stdout
-            else:
-                return False, result.stderr or result.stdout
-
         except subprocess.TimeoutExpired:
-            return False, f"Command timed out after {self.config.validation_timeout}s"
-        except Exception as e:
-            return False, str(e)
-
-    def _validate_python(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate Python code."""
-        python_path = self.language_paths.python or "python3"
-
-        # Always use temp file for validation (original file may not exist yet)
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
-
-        success, output = self._run_command([python_path, "-m", "py_compile", temp_file])
-        Path(temp_file).unlink(missing_ok=True)
-
-        return ValidationResult(success, None if success else output)
-
-    def _validate_javascript(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate JavaScript code."""
-        node_path = self.language_paths.node or "node"
-
-        # Always use temp file for validation
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".js", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
-
-        # Node will parse and report syntax errors
-        success, output = self._run_command([node_path, "--check", temp_file])
-        Path(temp_file).unlink(missing_ok=True)
-
-        return ValidationResult(success, None if success else output)
-
-    def _validate_typescript(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate TypeScript code."""
-        npx_path = self.language_paths.npx or "npx"
-
-        # Always use temp file for validation
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".ts", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
-
-        success, output = self._run_command([npx_path, "tsc", "--noEmit", temp_file])
-        Path(temp_file).unlink(missing_ok=True)
-
-        return ValidationResult(success, None if success else output)
-
-    def _validate_java(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate Java code."""
-        javac_path = self.language_paths.javac or "javac"
-
-        # Extract class name from code
-        import re
-        match = re.search(r"public\s+class\s+(\w+)", code)
-        class_name = match.group(1) if match else "Main"
-
-        # Always use temp directory for validation
-        with tempfile.TemporaryDirectory() as tmpdir:
-            temp_file = Path(tmpdir) / f"{class_name}.java"
-            temp_file.write_text(code)
-
-            success, output = self._run_command([javac_path, str(temp_file)])
-
-        return ValidationResult(success, None if success else output)
-
-    def _validate_csharp(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate C# code."""
-        dotnet_path = self.language_paths.dotnet or "dotnet"
-
-        # Always use temp directory for validation
-        with tempfile.TemporaryDirectory() as tmpdir:
-            temp_file = Path(tmpdir) / "Program.cs"
-            temp_file.write_text(code)
-
-            # Create a minimal project file
-            csproj = Path(tmpdir) / "temp.csproj"
-            csproj.write_text(
-                '<?xml version="1.0" encoding="utf-8"?>'
-                '<Project Sdk="Microsoft.NET.Sdk">'
-                "<PropertyGroup>"
-                "<OutputType>Exe</OutputType>"
-                "<TargetFramework>net6.0</TargetFramework>"
-                "</PropertyGroup>"
-                "</Project>"
+            return ValidationResult(
+                False,
+                f"Validation command timed out after {self.config.validation_timeout}s: "
+                f"{' '.join(command)}",
+                environment_error=True,
+            )
+        except OSError as e:
+            return ValidationResult(
+                False, f"Could not run {command[0]}: {e}", environment_error=True
             )
 
-            success, output = self._run_command([dotnet_path, "build", str(csproj)])
+        if result.returncode == 0:
+            return ValidationResult(True, None)
+        output = (result.stderr or result.stdout or "").strip()
+        return ValidationResult(False, output or f"Exited with code {result.returncode}")
 
-        return ValidationResult(success, None if success else output)
+    # --------------------------------------------------------------- languages
 
-    def _validate_php(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate PHP code."""
-        php_path = self.language_paths.php or "php"
+    def _validate_python(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command(
+            [self._tool("python"), "-m", "py_compile", source.name], workdir
+        )
 
-        # Always use temp file for validation
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".php", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
+    def _validate_javascript(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command([self._tool("node"), "--check", source.name], workdir)
 
-        success, output = self._run_command([php_path, "-l", temp_file])
-        Path(temp_file).unlink(missing_ok=True)
+    def _validate_typescript(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command(
+            [self._tool("npx"), "tsc", "--noEmit", source.name], workdir
+        )
 
-        return ValidationResult(success, None if success else output)
+    def _validate_java(self, source: Path, workdir: Path) -> ValidationResult:
+        out = workdir / "classes"
+        out.mkdir()
+        return self._run_command(
+            [self._tool("javac"), "-d", str(out), source.name], workdir
+        )
 
-    def _validate_go(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate Go code."""
-        go_path = self.language_paths.go or "go"
+    def _validate_csharp(self, source: Path, workdir: Path) -> ValidationResult:
+        csproj = workdir / "temp.csproj"
+        csproj.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<Project Sdk="Microsoft.NET.Sdk">'
+            "<PropertyGroup>"
+            "<OutputType>Exe</OutputType>"
+            "<TargetFramework>net6.0</TargetFramework>"
+            "</PropertyGroup>"
+            "</Project>"
+        )
+        return self._run_command([self._tool("dotnet"), "build", csproj.name], workdir)
 
-        # Always use temp directory for validation
-        with tempfile.TemporaryDirectory() as tmpdir:
-            temp_file = Path(tmpdir) / "main.go"
-            temp_file.write_text(code)
+    def _validate_php(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command([self._tool("php"), "-l", source.name], workdir)
 
-            success, output = self._run_command([go_path, "build", str(temp_file)])
+    def _validate_go(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command(
+            [self._tool("go"), "build", "-o", str(workdir / "build_output"), source.name],
+            workdir,
+        )
 
-        return ValidationResult(success, None if success else output)
+    def _validate_rust(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command(
+            [
+                self._tool("rustc"),
+                "--crate-type", "lib",
+                "--edition", "2021",
+                "--out-dir", str(workdir / "build_output"),
+                source.name,
+            ],
+            workdir,
+        )
 
-    def _validate_rust(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate Rust code."""
-        rustc_path = self.language_paths.rustc or "rustc"
-
-        # Always use temp file for validation
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".rs", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
-
-        success, output = self._run_command([rustc_path, "--crate-type", "lib", temp_file])
-        Path(temp_file).unlink(missing_ok=True)
-
-        return ValidationResult(success, None if success else output)
-
-    def _validate_ruby(
-        self, code: str, filename: Optional[str] = None
-    ) -> ValidationResult:
-        """Validate Ruby code."""
-        ruby_path = self.language_paths.ruby or "ruby"
-
-        # Always use temp file for validation
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".rb", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
-
-        success, output = self._run_command([ruby_path, "-c", temp_file])
-        Path(temp_file).unlink(missing_ok=True)
-
-        return ValidationResult(success, None if success else output)
+    def _validate_ruby(self, source: Path, workdir: Path) -> ValidationResult:
+        return self._run_command([self._tool("ruby"), "-c", source.name], workdir)

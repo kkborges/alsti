@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from .config import Config
-from .gemini_client import GeminiClient
+from .gemini_client import GeminiAPIError, GeminiClient, GeminiEmptyResponseError
 from .code_validator import CodeValidator, Language, ValidationResult
 
 
@@ -98,9 +98,28 @@ class CodeGenerator:
             )
             self.console.print(f"[dim]{step.description}[/dim]")
 
-            result = self._generate_step(
-                step, project_description, generated_code
-            )
+            try:
+                result = self._generate_step(
+                    step, project_description, generated_code
+                )
+            except GeminiAPIError as e:
+                # Key, model, quota or network problem: retrying the remaining
+                # steps would only repeat the same failure.
+                logger.error(f"Gemini API failure, stopping generation: {e}")
+                self.console.print(f"[bold red]✗ Gemini API failure: {e}[/bold red]")
+                self.console.print("[red]Generation stopped. Fix the problem and run again.[/red]\n")
+                for pending in steps[idx - 1:]:
+                    results.append(GenerationResult(
+                        step=pending,
+                        code="",
+                        validation_result=ValidationResult(
+                            False, f"Not generated: Gemini API failure ({e})",
+                            environment_error=True,
+                        ),
+                        attempts=0,
+                        success=False,
+                    ))
+                break
             results.append(result)
 
             if result.success:
@@ -149,6 +168,8 @@ class CodeGenerator:
         code = None
         validation_result = None
         previous_error = None
+        previous_code = None
+        attempt = 0
 
         for attempt in range(1, self.config.max_retry_attempts + 1):
             if attempt > 1:
@@ -156,58 +177,75 @@ class CodeGenerator:
                     f"[yellow]  ↻ Retry {attempt}/{self.config.max_retry_attempts}[/yellow]"
                 )
 
+            # Generate code. GeminiAPIError (key, model, quota...) is not
+            # caught here: it stops the whole project in generate_project.
             try:
-                # Generate code
                 with Progress(
                     SpinnerColumn(),
                     TextColumn("[progress.description]{task.description}"),
                     console=self.console,
                 ) as progress:
                     progress.add_task(description="  Generating code...", total=None)
-                    code = self.gemini_client.generate_code(
-                        step.description, context, previous_error
+                    response = self.gemini_client.generate_code(
+                        step.description,
+                        context,
+                        previous_error=previous_error,
+                        previous_code=previous_code,
+                        filename=step.filename,
                     )
+            except GeminiEmptyResponseError as e:
+                # Nothing to fix in the code: ask again with the same prompt
+                logger.warning(f"Attempt {attempt}: {e}")
+                self.console.print(f"[yellow]  ⚠ {e}[/yellow]")
+                validation_result = ValidationResult(False, str(e))
+                continue
 
-                # Extract code if wrapped in markdown
-                code = self.gemini_client.extract_code_from_response(code)
+            code = self.gemini_client.extract_code_from_response(response)
 
-                # Validate code
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("[progress.description]{task.description}"),
-                    console=self.console,
-                ) as progress:
-                    progress.add_task(description="  Validating code...", total=None)
-                    validation_result = self.validator.validate(
-                        code, step.language, step.filename
-                    )
+            # Validate code
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=self.console,
+            ) as progress:
+                progress.add_task(description="  Validating code...", total=None)
+                validation_result = self.validator.validate(
+                    code, step.language, step.filename
+                )
 
-                if validation_result.success:
-                    return GenerationResult(
-                        step=step,
-                        code=code,
-                        validation_result=validation_result,
-                        attempts=attempt,
-                        success=True,
-                    )
-                else:
-                    previous_error = validation_result.error_message
-                    self.console.print(
-                        f"[yellow]  ⚠ Validation error: "
-                        f"{validation_result.error_message[:100]}...[/yellow]"
-                    )
+            if validation_result.success:
+                return GenerationResult(
+                    step=step,
+                    code=code,
+                    validation_result=validation_result,
+                    attempts=attempt,
+                    success=True,
+                )
 
-            except Exception as e:
-                logger.error(f"Error in attempt {attempt}: {e}")
-                previous_error = str(e)
-                self.console.print(f"[red]  ✗ Error: {str(e)[:100]}...[/red]")
+            if validation_result.environment_error:
+                # The compiler could not run: Gemini cannot fix that
+                self.console.print(
+                    f"[red]  ✗ Environment problem, not a code error: "
+                    f"{validation_result.error_message}[/red]"
+                )
+                break
 
-        # All attempts failed
+            previous_error = validation_result.error_message
+            previous_code = code
+            self.console.print(
+                f"[yellow]  ⚠ Validation error: "
+                f"{validation_result.error_message[:100]}...[/yellow]"
+            )
+
+        # All attempts failed: keep the last version for inspection
+        if code:
+            self._save_failed_code(step.filename, code)
+
         return GenerationResult(
             step=step,
             code=code or "",
             validation_result=validation_result or ValidationResult(False, "All attempts failed"),
-            attempts=self.config.max_retry_attempts,
+            attempts=attempt,
             success=False,
         )
 
@@ -252,8 +290,15 @@ class CodeGenerator:
         """
         output_path = self.project_dir / filename
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(code)
+        output_path.write_text(code, encoding="utf-8")
         logger.info(f"Saved code to {output_path}")
+
+    def _save_failed_code(self, filename: str, code: str):
+        """Save the last failed version of a file to <project>/_failed/."""
+        output_path = self.project_dir / "_failed" / filename
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(code, encoding="utf-8")
+        logger.info(f"Saved last failed version to {output_path}")
 
     def _print_summary(self, results: List[GenerationResult]):
         """

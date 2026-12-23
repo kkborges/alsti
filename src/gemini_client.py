@@ -1,102 +1,164 @@
 """
-Gemini API client for code generation.
+Gemini API client for code generation (google-genai SDK).
 """
 
-import google.generativeai as genai
-from typing import Optional
+import importlib
+import re
+import time
+from typing import Optional, Tuple, Type
+
+from google import genai
+from google.genai import errors, types
 from loguru import logger
 
 from .config import Config
+
+# HTTP status codes worth retrying: rate limit / quota and server-side failures.
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def _network_error_types() -> Tuple[Type[BaseException], ...]:
+    """Connection/timeout errors of whichever HTTP library the SDK uses."""
+    found = [OSError]  # ConnectionError, TimeoutError, requests' errors
+    for module in ("httpx2", "httpx"):
+        try:
+            found.append(importlib.import_module(module).HTTPError)
+        except (ImportError, AttributeError):
+            pass
+    return tuple(found)
+
+
+NETWORK_ERRORS = _network_error_types()
+
+SYSTEM_INSTRUCTION = (
+    "You are an expert software developer. Generate clean, production-ready code "
+    "following best practices for the specified language and framework."
+)
+
+
+class GeminiAPIError(Exception):
+    """The API call failed for a reason the code cannot fix (key, model, quota...).
+
+    Never send this to Gemini as a "code error".
+    """
+
+
+class GeminiEmptyResponseError(Exception):
+    """Gemini answered without any text (e.g. blocked by safety filters)."""
 
 
 class GeminiClient:
     """Client for interacting with Google's Gemini AI."""
 
-    def __init__(self, config: Config):
-        """
-        Initialize Gemini client.
-
-        Args:
-            config: Application configuration
-        """
+    def __init__(self, config: Config, client: Optional[genai.Client] = None):
         self.config = config
-        genai.configure(api_key=config.gemini_api_key)
-        self.model = genai.GenerativeModel(config.gemini_model)
-        logger.info(f"Initialized Gemini client with model: {config.gemini_model}")
+        self.client = client or genai.Client(api_key=config.gemini_api_key)
+        self.model = config.gemini_model
+        logger.info(f"Initialized Gemini client with model: {self.model}")
 
     def generate_code(
         self,
         prompt: str,
         context: Optional[str] = None,
         previous_error: Optional[str] = None,
+        previous_code: Optional[str] = None,
+        filename: Optional[str] = None,
     ) -> str:
         """
-        Generate code using Gemini AI.
-
-        Args:
-            prompt: The code generation prompt
-            context: Additional context (previous code, project description, etc.)
-            previous_error: Error from previous attempt (for fix iterations)
-
-        Returns:
-            Generated code as string
+        Generate (or fix) the code of one file.
 
         Raises:
-            Exception: If generation fails
+            GeminiAPIError: the API failed and retrying will not help
+            GeminiEmptyResponseError: the API returned no text
         """
-        full_prompt = self._build_prompt(prompt, context, previous_error)
-
-        try:
-            logger.debug(f"Sending prompt to Gemini: {full_prompt[:200]}...")
-            response = self.model.generate_content(full_prompt)
-
-            if not response.text:
-                raise ValueError("Empty response from Gemini API")
-
-            logger.info("Successfully generated code from Gemini")
-            return response.text
-
-        except Exception as e:
-            logger.error(f"Error generating code with Gemini: {e}")
-            raise
-
-    def _build_prompt(
-        self, prompt: str, context: Optional[str], previous_error: Optional[str]
-    ) -> str:
-        """
-        Build the complete prompt for Gemini.
-
-        Args:
-            prompt: Base prompt
-            context: Additional context
-            previous_error: Previous error if any
-
-        Returns:
-            Complete prompt string
-        """
-        parts = []
-
-        # Add system context
-        parts.append(
-            "You are an expert software developer. Generate clean, production-ready code "
-            "following best practices for the specified language and framework."
+        full_prompt = self.build_prompt(
+            prompt, context, previous_error, previous_code, filename
         )
+        logger.debug(f"Sending prompt to Gemini: {full_prompt[:200]}...")
+        response = self._call_api(full_prompt)
 
-        # Add context if provided
-        if context:
-            parts.append(f"\n### Context:\n{context}")
-
-        # Add previous error if this is a fix attempt
-        if previous_error:
-            parts.append(
-                f"\n### Previous Error:\n{previous_error}\n"
-                "Please fix the code to resolve this error."
+        text = response.text
+        if not text or not text.strip():
+            reason = None
+            if response.candidates:
+                reason = response.candidates[0].finish_reason
+            raise GeminiEmptyResponseError(
+                f"Empty response from Gemini (finish reason: {reason})"
             )
 
-        # Add main prompt
+        logger.info("Successfully generated code from Gemini")
+        return text
+
+    def _call_api(self, full_prompt: str):
+        """Call the API, retrying with backoff on rate limits and server errors."""
+        retries = max(0, self.config.gemini_api_retries)
+        for attempt in range(retries + 1):
+            try:
+                return self.client.models.generate_content(
+                    model=self.model,
+                    contents=full_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTION
+                    ),
+                )
+            except errors.APIError as e:
+                retryable = e.code in RETRYABLE_STATUS
+                detail = f"Gemini API error {e.code}: {e.message or e.status}"
+            except NETWORK_ERRORS as e:
+                retryable = True
+                detail = f"Network error calling Gemini: {e}"
+
+            if not retryable or attempt == retries:
+                logger.error(detail)
+                raise GeminiAPIError(self._hint(detail))
+
+            wait = min(2 ** (attempt + 1), 60)
+            logger.warning(f"{detail} - retrying in {wait}s ({attempt + 1}/{retries})")
+            time.sleep(wait)
+
+    def _hint(self, detail: str) -> str:
+        """Add a hint about the usual cause of an API error."""
+        if " 404" in detail or "not found" in detail.lower():
+            return f"{detail}\nCheck GEMINI_MODEL in .env (current: {self.model})."
+        if " 400" in detail or " 401" in detail or " 403" in detail:
+            return f"{detail}\nCheck GEMINI_API_KEY in .env and the key's permissions."
+        if " 429" in detail:
+            return f"{detail}\nQuota or rate limit exhausted; wait or check your plan."
+        return detail
+
+    @staticmethod
+    def build_prompt(
+        prompt: str,
+        context: Optional[str] = None,
+        previous_error: Optional[str] = None,
+        previous_code: Optional[str] = None,
+        filename: Optional[str] = None,
+    ) -> str:
+        """Build the complete prompt for Gemini."""
+        parts = []
+
+        if context:
+            parts.append(f"### Context:\n{context}")
+
+        if filename:
+            parts.append(f"\n### File to write:\n{filename}")
+
         parts.append(f"\n### Task:\n{prompt}")
 
-        # Add formatting instructions
+        # Fix attempt: send the code that failed together with its error, so
+        # Gemini corrects it instead of rewriting the file from scratch.
+        if previous_error:
+            if previous_code:
+                parts.append(
+                    "\n### Your previous version of this file (it failed validation):\n"
+                    f"{previous_code}"
+                )
+            parts.append(
+                f"\n### Validation error:\n{previous_error}\n"
+                "Fix the code so this error is resolved. Keep everything that already "
+                "works and return the COMPLETE corrected file, not just the changed part."
+            )
+
         parts.append(
             "\n### Instructions:\n"
             "- Return ONLY the code for THIS SPECIFIC FILE, nothing else\n"
@@ -128,26 +190,25 @@ class GeminiClient:
 
         return "\n".join(parts)
 
-    def extract_code_from_response(self, response: str) -> str:
+    @staticmethod
+    def extract_code_from_response(response: str) -> str:
         """
-        Extract code from Gemini's response, handling markdown code blocks.
+        Extract the code from Gemini's answer.
 
-        Args:
-            response: Raw response from Gemini
-
-        Returns:
-            Extracted code
+        Handles text before/after the code block and several blocks (the
+        longest one is taken). An answer without code fences is returned as is.
         """
-        # Remove markdown code blocks if present
-        lines = response.strip().split("\n")
+        blocks = re.findall(
+            r"^[ \t]*(```|~~~)[^\n]*\n(.*?)^[ \t]*\1[ \t]*$",
+            response,
+            flags=re.DOTALL | re.MULTILINE,
+        )
+        if blocks:
+            return max((body for _, body in blocks), key=len).rstrip() + "\n"
 
-        # Check if response starts with code block
-        if lines[0].startswith("```"):
-            # Remove first line (```language)
-            lines = lines[1:]
+        # Opening fence without a closing one (truncated answer)
+        match = re.search(r"^[ \t]*(```|~~~)[^\n]*\n(.*)\Z", response, re.DOTALL | re.MULTILINE)
+        if match:
+            return match.group(2).rstrip() + "\n"
 
-            # Remove last line if it's ```
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-
-        return "\n".join(lines)
+        return response.strip() + "\n"

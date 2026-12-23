@@ -25,7 +25,7 @@ def test_dependencies():
     """Test that required dependencies are installed."""
     print("\nTesting dependencies...")
     required = [
-        'google.generativeai',
+        'google.genai',
         'dotenv',
         'click',
         'colorama',
